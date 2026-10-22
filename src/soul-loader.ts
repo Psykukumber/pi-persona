@@ -93,9 +93,33 @@ const NUMERIC_KEYS = [
   "formality", "tsundere", "sarcasm",
 ];
 
+class UnsafeFrontmatterError extends Error {
+  constructor() {
+    super("[pi-persona] 只支持 YAML frontmatter，已忽略不安全或不完整的 frontmatter。");
+  }
+}
+
+/**
+ * gray-matter 会根据 `---js` / `---javascript` 选择可执行的 JS 引擎（内部 eval）。
+ * 只允许 YAML，并在 gray-matter 剥离 BOM 之前先剥离，保证校验的就是它要解析的文本。
+ */
+function parseSafeMatter(raw: string): matter.GrayMatterFile<string> {
+  const content = raw.replace(/^\uFEFF/, "");
+  if (/^---(?!-)/.test(content) && !/^---(?:\r?\n|$)/.test(content)) {
+    throw new UnsafeFrontmatterError();
+  }
+  if (/^---(?:\r?\n|$)/.test(content) && !/^---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/.test(content)) {
+    throw new UnsafeFrontmatterError();
+  }
+  return matter(content, {
+    language: "yaml",
+    engines: { javascript: () => { throw new UnsafeFrontmatterError(); } },
+  });
+}
+
 function parseMdFrontmatter(raw: string, onWarning?: SoulWarningSink): Record<string, any> {
   try {
-    const parsed = matter(raw);
+    const parsed = parseSafeMatter(raw);
     const fm: Record<string, any> = parsed.data as Record<string, any>;
     // 数值字段转换。非法值不再静默变成 0.5，而是提示并交给 DEFAULT_TRAITS。
     for (const key of NUMERIC_KEYS) {
@@ -114,7 +138,8 @@ function parseMdFrontmatter(raw: string, onWarning?: SoulWarningSink): Record<st
       fm[key] = n;
     }
     return fm;
-  } catch {
+  } catch (err) {
+    if (err instanceof UnsafeFrontmatterError) onWarning?.(err.message);
     return {};
   }
 }
@@ -122,11 +147,12 @@ function parseMdFrontmatter(raw: string, onWarning?: SoulWarningSink): Record<st
 /**
  * 读取 .md 文件的正文（跳过 --- frontmatter ---），使用 gray-matter
  */
-function readMdBody(filePath: string): string | null {
+function readMdBody(filePath: string, onWarning?: SoulWarningSink): string | null {
   try {
     const raw = fs.readFileSync(filePath, "utf-8");
-    return matter(raw).content.trim() || null;
-  } catch {
+    return parseSafeMatter(raw).content.trim() || null;
+  } catch (err) {
+    if (err instanceof UnsafeFrontmatterError) onWarning?.(err.message);
     return null;
   }
 }
@@ -208,7 +234,7 @@ export function loadSoul(options: LoadSoulOptions = {}): SoulDefinition | null {
   };
 
   const soulPath = userSoulFile();
-  const systemPrompt = readMdBody(soulPath);
+  const systemPrompt = readMdBody(soulPath, onWarning);
   if (!systemPrompt) {
     cachedWarnings = warnings;
     cachedSoul = null;
@@ -224,7 +250,7 @@ export function loadSoul(options: LoadSoulOptions = {}): SoulDefinition | null {
     metadata = {};
   }
 
-  const userProfile = readMdBody(userProfileFile()) ?? undefined;
+  const userProfile = readMdBody(userProfileFile(), onWarning) ?? undefined;
 
   cachedWarnings = warnings;
   cachedSoul = buildSoul(metadata, systemPrompt, userProfile);

@@ -1,6 +1,6 @@
 # pi-persona
 
-`pi-persona` is a pi extension that adds a persistent persona and emotional state system to pi. It reads your custom soul definition, changes mood based on command results, test/build status, user feedback, and interaction time, then injects the current persona and emotion into each turn's system prompt.
+`pi-persona` is a pi extension that adds a persistent persona and emotional state system to pi. It reads your custom soul definition, changes mood based on command results, test/build status, user feedback, and interaction time, then adds the persona to the system prompt and the current emotion to the conversation.
 
 In plain words: pi gets a bit of personality, a bit of memory, and feels more like someone coding alongside you.
 
@@ -9,6 +9,12 @@ In plain words: pi gets a bit of personality, a bit of memory, and feels more li
 ```bash
 pi install npm:@smoose/pi-persona
 ```
+
+Requires pi 1.2.0 or later.
+
+## How It Reaches the Model
+
+The persona (`SOUL.md` and `USER.md`) is the only part added to the system prompt, so it stays identical across turns and does not break prompt caching. The current emotion is appended to the conversation as a hidden message (not shown in the UI, but visible to the model) only when the emotion or its intensity level changes. It carries no exact percentage or timestamp, so natural decay alone never adds a new one. Earlier snapshots stay in the history unchanged; the model is told that only the latest one counts. After a branch switch, compaction or context edit removes the latest snapshot, it is sent again on the next prompt, or right away when pi continues automatically after compaction.
 
 ## Features
 
@@ -65,7 +71,7 @@ Recommended contents:
 
 ## Writing IDENTIFY.md
 
-`IDENTIFY.md` uses frontmatter to configure metadata and trait values.
+`IDENTIFY.md` uses YAML frontmatter to configure metadata and trait values. Only YAML is accepted: frontmatter in another language (such as `---js`) or without a closing `---` is ignored with a warning and never evaluated.
 
 ```markdown
 ---
@@ -143,7 +149,7 @@ Examples:
 
 Supported emotions: `joy`, `trust`, `fear`, `surprise`, `sadness`, `disgust`, `anger`, and `anticipation`. Chinese labels such as `喜悦` and `愤怒` are also accepted. Intensity accepts `0-1`, `0-100`, or percentages.
 
-When `/persona emotion off` is active, command results, test status, user feedback, late-night checks, and natural decay no longer change the mood. The system prompt still includes the frozen emotion. `/persona set` continues to work and can manually change that fixed emotion.
+When `/persona emotion off` is active, command results, test status, user feedback, late-night checks, and natural decay no longer change the mood. The model still receives the frozen emotion. `/persona set` continues to work and can manually change that fixed emotion.
 
 `/persona` opens an overlay showing:
 

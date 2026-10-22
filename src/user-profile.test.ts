@@ -119,15 +119,22 @@ test("MoodEngine injects user profile as a separate human-context section", () =
     DEFAULT_EMOTION_CONFIG,
   );
 
-  const prompt = engine.getSystemPromptAddition();
+  const prompt = engine.getPersonaPrompt();
 
   assert.match(prompt, /## Your Soul/);
   assert.match(prompt, /## The Human You're Helping/);
   assert.match(prompt, /user-maintained context and preferences/);
   assert.match(prompt, /Name: Sam/);
-  assert.match(prompt, /## Your Current Emotion/);
   assert.ok(prompt.indexOf("## Your Soul") < prompt.indexOf("## The Human You're Helping"));
-  assert.ok(prompt.indexOf("## The Human You're Helping") < prompt.indexOf("## Your Current Emotion"));
+});
+
+test("the stable persona prompt carries no mood, and mood snapshots carry no percentage", () => {
+  const engine = new MoodEngine(createSoul(), createPersistentState(), DEFAULT_EMOTION_CONFIG);
+
+  assert.doesNotMatch(engine.getPersonaPrompt(), /## Your Current Emotion/);
+  const emotion = engine.getEmotionPrompt();
+  assert.match(emotion, /## Your Current Emotion/);
+  assert.doesNotMatch(emotion, /%/);
 });
 
 test("MoodEngine does not inject human-context section without userProfile", () => {
@@ -137,5 +144,5 @@ test("MoodEngine does not inject human-context section without userProfile", () 
     DEFAULT_EMOTION_CONFIG,
   );
 
-  assert.doesNotMatch(engine.getSystemPromptAddition(), /## The Human You're Helping/);
+  assert.doesNotMatch(engine.getPersonaPrompt(), /## The Human You're Helping/);
 });

@@ -41,6 +41,7 @@ interface PersonaRuntimeState {
 }
 
 const LATE_NIGHT_COOLDOWN_MS = 30 * 60 * 1000; // 30 分钟
+const MOOD_MESSAGE_TYPE = "persona-mood";
 
 export default function personaExtension(pi: ExtensionAPI) {
   const state: PersonaRuntimeState = {
@@ -114,8 +115,9 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
 
     const input = event.input as { command?: string } | undefined;
     const command = input?.command ?? "";
-    const details = event.details as { exitCode?: number } | undefined;
-    const exitCode = details?.exitCode;
+    // Pi 1.x 只在 structuredContent 里报告退出码；details 不含 exitCode。
+    const result = event.structuredContent as { exit_code?: number } | undefined;
+    const exitCode = result?.exit_code;
     const isError = event.isError || false;
     const hasFailed = isError || (exitCode !== undefined && exitCode !== 0);
 
@@ -208,7 +210,8 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
     }
 
     let engine = state.engine;
-    if (engine && state.pendingImplicitAcceptance) {
+    // 只有用户真正发出的新提示才代表接受上一轮；后台 custom 消息触发的轮次不算。
+    if (engine && event.messageType === "user" && state.pendingImplicitAcceptance) {
       const explicitUserEvent = detectExplicitUserFeedback(
         event.prompt,
         DEFAULT_EMOTION_CONFIG,
@@ -242,10 +245,22 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
     await refreshGlobalMood(engine, true);
     if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
 
-    const addition = engine.getSystemPromptAddition();
+    // 系统提示词只放固定人格，保证前缀缓存不因心情变化失效；心情作为隐藏消息追加在末尾。
     return {
-      systemPrompt: event.systemPrompt + "\n\n---\n\n" + addition + "\n\n---",
+      systemPrompt: event.systemPrompt + "\n\n---\n\n" + engine.getPersonaPrompt() + "\n\n---",
+      message: moodMessage(engine, ctx),
     };
+  });
+
+  pi.on("session_compact", async (event, ctx) => {
+    // 溢出重试与已排队的续跑不会再触发 before_agent_start，压缩又可能移除了最新心情快照。
+    // 只搭上已经要发生的续跑；普通压缩不能额外启动一轮模型调用，等下次提示时自然补齐。
+    if (!event.willRetry && !ctx.hasPendingMessages()) return;
+    const engine = state.engine;
+    if (!engine) return;
+    await refreshGlobalMood(engine, false);
+    const message = moodMessage(engine, ctx);
+    if (message) pi.sendMessage(message, { deliverAs: "steer" });
   });
 }
 
@@ -258,6 +273,22 @@ function resetRuntimeState(state: PersonaRuntimeState): void {
   resetErrorStreak(state.repeatedErrors);
   state.pendingImplicitAcceptance = false;
   state.currentAgentHadNegativeEvent = false;
+}
+
+/**
+ * 只在当前分支的有效上下文里没有相同快照时才追加。按会话投影判断，而不是内存标记，
+ * 这样分支切换、压缩和上下文编辑移除旧快照后都会正确补发；旧快照保留在历史里，不改写缓存前缀。
+ */
+function moodMessage(engine: MoodEngine, ctx: ExtensionContext) {
+  const content = engine.getEmotionPrompt();
+  const messages = ctx.sessionManager.buildSessionProjection().messages;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role !== "custom" || message.customType !== MOOD_MESSAGE_TYPE) continue;
+    if (message.content === content) return undefined;
+    break;
+  }
+  return { customType: MOOD_MESSAGE_TYPE, content, display: false };
 }
 
 function extractUserText(content: Extract<AgentEndEvent["messages"][number], { role: "user" }>["content"]): string {
