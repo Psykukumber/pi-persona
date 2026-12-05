@@ -10,21 +10,21 @@ In plain words: pi gets a bit of personality, a bit of memory, and feels more li
 pi install npm:@smoose/pi-persona
 ```
 
-Requires pi 1.2.0 or later.
+Requires pi 1.4.0 or later. The persona uses pi's custom system-prompt section API and works with stock pi 1.4.0; no fork is required.
 
 ## How It Reaches the Model
 
-The persona (`SOUL.md` and `USER.md`) is the only part added to the system prompt, so it stays identical across turns and does not break prompt caching. The current emotion is appended to the conversation as a hidden message (not shown in the UI, but visible to the model) only when the emotion or its intensity level changes. It carries no exact percentage or timestamp, so natural decay alone never adds a new one. Earlier snapshots stay in the history unchanged; the model is told that only the latest one counts. After a branch switch, compaction or context edit removes the latest snapshot, it is sent again on the next prompt, or right away when pi continues automatically after compaction.
+The persona is added as a `<persona>` system-prompt section; pi's default identity, tools, rules and documentation remain in place. The default identity and persona instructions can conflict. The section includes language and safety rules, the authoritative local date, `SOUL.md` with its absolute path, personality-evolution instructions, and optional `USER.md` context. It stays identical within a local day unless those files change, and is recorded in the session so exports show it. A custom `SYSTEM.md` (`customPrompt`) keeps ownership of the identity; the extension does not override it. The current emotion is appended to the conversation as a hidden message (not shown in the UI, but visible to the model) only when the emotion or its intensity level changes. It carries no exact percentage or timestamp, so decay within the same intensity level adds no new snapshot. Earlier snapshots stay in the history unchanged; the model is told that only the latest one counts. After a branch switch, compaction or context edit removes the latest snapshot, it is sent again on the next prompt, or right away when pi continues automatically after compaction.
 
 ## Features
 
-- **Soul prompt injection**: reads persona text from `SOUL.md` in the pi agent directory.
+- **Persona section**: adds `SOUL.md`, local-date awareness, safety rules and personality-evolution guidance alongside pi's default identity. The agent may refine only the `## Evolved Traits` section of `SOUL.md`, at most once daily.
 - **Identity and traits**: reads name, emoji, description, and trait values from `IDENTIFY.md`.
 - **User preference context**: reads user-maintained context from `USER.md`.
 - **Emotion wheel model**: based on Plutchik's 8 basic emotions: joy, trust, fear, surprise, sadness, disgust, anger, and anticipation.
 - **Compound emotions**: supports adjacent emotion blends such as love, awe, disappointment, contempt, and more.
 - **Cross-session persistence**: stores mood state in `mood-state.json`, beside the other files.
-- **Multi-session synchronization**: uses a file lock to avoid multiple pi sessions overwriting the shared mood state.
+- **Multi-session synchronization**: mutations read the latest disk state under a cross-process file lock and write atomically with mode 0600. Reads and natural decay do not lock or write. JSON, YAML and I/O failures propagate instead of silently falling back to local state.
 - **Automatic emotion triggers**: passing tests feels good, repeated failures get annoying, and late-night interaction feels a little concerning. Reasonable. Who is debugging at midnight anyway?
 - **Emotion update switch**: use a command to freeze automatic emotion changes while keeping the current emotion in the prompt.
 - **Footer display**: shows the current soul and emotion in the footer.
@@ -71,7 +71,7 @@ Recommended contents:
 
 ## Writing IDENTIFY.md
 
-`IDENTIFY.md` uses YAML frontmatter to configure metadata and trait values. Only YAML is accepted: frontmatter in another language (such as `---js`) or without a closing `---` is ignored with a warning and never evaluated.
+`IDENTIFY.md` uses YAML frontmatter to configure metadata and trait values. Only YAML is accepted: executable languages (such as `---js`), missing closing fences, malformed YAML and invalid metadata throw an error and are never evaluated.
 
 ```markdown
 ---
@@ -105,11 +105,11 @@ Field reference:
 | `tsundere`          | 0-1    | Tsundere level; higher values are less easily moved by positive events |
 | `sarcasm`           | 0-1    | Sarcasm; higher values amplify negative events                         |
 
-Invalid numeric values are ignored and fall back to defaults.
+Trait values must be finite numbers in the 0–1 range. Invalid values fail explicitly; omitted fields use defaults. `description` is display metadata, not part of the model's persona.
 
 ## Writing USER.md
 
-`USER.md` is user-maintained preference and context information. It is injected into the `## The Human You're Helping` section.
+`USER.md` is user-maintained preference and context information. It is included under `USER PROFILE` in the persona section.
 
 Example:
 
@@ -191,6 +191,7 @@ src/footer.ts             # footer status text
 src/global-mood.ts        # global mood synchronization
 src/mood-engine.ts        # emotion state machine
 src/persistence.ts        # state persistence and lock
+src/preamble.ts           # stable identity, date and evolution instructions
 src/soul-loader.ts        # SOUL / IDENTIFY / USER loading
 src/triggers.ts           # emotion triggers
 src/types.ts              # type definitions and default emotion config

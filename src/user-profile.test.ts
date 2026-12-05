@@ -15,9 +15,8 @@ function withTemporaryHome(fn: (home: string) => void): void {
 
   try {
     process.env.HOME = home;
-    // The agent directory wins over HOME, so a developer with it exported
-    // would otherwise run these against their real one.
-    delete process.env.PI_CODING_AGENT_DIR;
+    // Explicitly isolate the SDK path: os.homedir() may retain the real HOME under Bun.
+    process.env.PI_CODING_AGENT_DIR = path.join(home, ".pi", "agent");
     invalidateSoulCache();
     fn(home);
   } finally {
@@ -132,6 +131,7 @@ test("the stable persona prompt carries no mood, and mood snapshots carry no per
   const engine = new MoodEngine(createSoul(), createPersistentState(), DEFAULT_EMOTION_CONFIG);
 
   assert.doesNotMatch(engine.getPersonaPrompt(), /## Your Current Emotion/);
+  assert.doesNotMatch(engine.getPersonaPrompt(), /Test soul/);
   const emotion = engine.getEmotionPrompt();
   assert.match(emotion, /## Your Current Emotion/);
   assert.doesNotMatch(emotion, /%/);

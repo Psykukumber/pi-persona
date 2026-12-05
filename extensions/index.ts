@@ -7,13 +7,16 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { MoodEngine } from "../src/mood-engine.js";
+import { soulPreamble } from "../src/preamble.js";
 import {
   restorePersistentState,
 } from "../src/persistence.js";
 import { applyGlobalMoodEvent, refreshGlobalMood } from "../src/global-mood.js";
 import { loadSoul } from "../src/soul-loader.js";
-import { getFooterStatusText, tickAndGetFooterText } from "../src/footer.js";
+import { getFooterStatusText } from "../src/footer.js";
 import { registerPersonaCommands } from "../src/commands.js";
 import {
   createRepeatedErrorState,
@@ -34,19 +37,16 @@ import type { RepeatedErrorState } from "../src/triggers.js";
 
 interface PersonaRuntimeState {
   engine: MoodEngine | null;
-  lastLateNightTrigger: number;
   repeatedErrors: RepeatedErrorState;
   pendingImplicitAcceptance: boolean;
   currentAgentHadNegativeEvent: boolean;
 }
 
-const LATE_NIGHT_COOLDOWN_MS = 30 * 60 * 1000; // 30 分钟
 const MOOD_MESSAGE_TYPE = "persona-mood";
 
 export default function personaExtension(pi: ExtensionAPI) {
   const state: PersonaRuntimeState = {
     engine: null,
-    lastLateNightTrigger: 0,
     repeatedErrors: createRepeatedErrorState(),
     pendingImplicitAcceptance: false,
     currentAgentHadNegativeEvent: false,
@@ -82,8 +82,8 @@ export default function personaExtension(pi: ExtensionAPI) {
       persistent.lastInteraction,
     );
 
-    // 在全局锁内基于磁盘最新状态执行自然衰减并写回，避免多进程 stale snapshot 互相覆盖。
-    await refreshGlobalMood(state.engine, true);
+    // 只读磁盘最新状态；自然衰减不写回，也不改变衰减锚点。
+    await refreshGlobalMood(state.engine, false);
 
     if (ctx.hasUI) {
       ctx.ui.setStatus("soul-mood", getFooterStatusText(state.engine));
@@ -93,7 +93,7 @@ export default function personaExtension(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     if (state.engine) {
-      await refreshGlobalMood(state.engine, true);
+      await refreshGlobalMood(state.engine, false);
     }
     state.engine = null;
     resetRuntimeState(state);
@@ -110,8 +110,9 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    const engine = state.engine;
-    if (!engine || event.toolName !== "bash") return;
+    if (event.toolName !== "bash") return;
+    const engine = await refreshRuntimeEngine(state);
+    if (!engine) return;
 
     const input = event.input as { command?: string } | undefined;
     const command = input?.command ?? "";
@@ -141,7 +142,7 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
   });
 
   pi.on("agent_end", async (event, ctx) => {
-    const engine = state.engine;
+    const engine = await refreshRuntimeEngine(state);
     if (!engine) return;
 
     let sawUserMessage = false;
@@ -180,38 +181,31 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
         DEFAULT_EMOTION_CONFIG,
         engine.soul.traits.extraversion,
       );
-      if (lateEvent) {
-        const now = Date.now();
-        if (now - state.lastLateNightTrigger >= LATE_NIGHT_COOLDOWN_MS) {
-          state.lastLateNightTrigger = now;
-          await applyAndNotify(engine, lateEvent, ctx);
-        }
-      }
+      if (lateEvent) await applyAndNotify(engine, lateEvent, ctx);
     }
 
-    await refreshGlobalMood(engine, true);
+    await refreshGlobalMood(engine, false);
     if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
     resetErrorStreak(state.repeatedErrors);
   });
 
   pi.on("turn_end", async (_event, ctx) => {
-    const engine = state.engine;
+    const engine = await refreshRuntimeEngine(state);
     if (!engine) return;
-    if (ctx.hasUI) ctx.ui.setStatus("soul-mood", tickAndGetFooterText(engine));
+    if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
   });
 
   pi.on("before_agent_start", async (event: BeforeAgentStartEvent, ctx) => {
-    const soulDef = loadSoul();
-    if (!soulDef) {
+    const engine = await refreshRuntimeEngine(state);
+    if (!engine) {
       state.engine = null;
       resetRuntimeState(state);
       if (ctx.hasUI) ctx.ui.setStatus("soul-mood", "");
       return;
     }
 
-    let engine = state.engine;
     // 只有用户真正发出的新提示才代表接受上一轮；后台 custom 消息触发的轮次不算。
-    if (engine && event.messageType === "user" && state.pendingImplicitAcceptance) {
+    if (event.messageType === "user" && state.pendingImplicitAcceptance) {
       const explicitUserEvent = detectExplicitUserFeedback(
         event.prompt,
         DEFAULT_EMOTION_CONFIG,
@@ -229,36 +223,21 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
       }
     }
 
-    if (!engine) {
-      const persistent = restorePersistentState();
-      engine = new MoodEngine(soulDef, persistent, DEFAULT_EMOTION_CONFIG);
-      engine.restoreState(
-        persistent.lastAngle,
-        persistent.lastIntensity,
-        persistent.lastInteraction,
-      );
-      state.engine = engine;
-    } else {
-      engine.soul = soulDef;
-    }
-
-    await refreshGlobalMood(engine, true);
     if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
 
-    // 系统提示词只放固定人格，保证前缀缓存不因心情变化失效；心情作为隐藏消息追加在末尾。
-    return {
-      systemPrompt: event.systemPrompt + "\n\n---\n\n" + engine.getPersonaPrompt() + "\n\n---",
-      message: moodMessage(engine, ctx),
-    };
+    // 避免强制替换整段提示词，以保留结构化章节及其会话记录；心情仍作为隐藏消息追加。
+    if (!event.systemPromptOptions.customPrompt) {
+      event.systemPromptOptions.sections.persona = soulPreamble(engine.soul, join(getAgentDir(), "SOUL.md"), new Date());
+    }
+    return { message: moodMessage(engine, ctx) };
   });
 
   pi.on("session_compact", async (event, ctx) => {
     // 溢出重试与已排队的续跑不会再触发 before_agent_start，压缩又可能移除了最新心情快照。
     // 只搭上已经要发生的续跑；普通压缩不能额外启动一轮模型调用，等下次提示时自然补齐。
     if (!event.willRetry && !ctx.hasPendingMessages()) return;
-    const engine = state.engine;
+    const engine = await refreshRuntimeEngine(state);
     if (!engine) return;
-    await refreshGlobalMood(engine, false);
     const message = moodMessage(engine, ctx);
     if (message) pi.sendMessage(message, { deliverAs: "steer" });
   });
@@ -268,8 +247,20 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
 // Helpers
 // ==============================================================
 
+async function refreshRuntimeEngine(state: PersonaRuntimeState): Promise<MoodEngine | null> {
+  const soul = loadSoul();
+  if (!soul) {
+    state.engine = null;
+    resetRuntimeState(state);
+    return null;
+  }
+  const engine = new MoodEngine(soul, restorePersistentState(), DEFAULT_EMOTION_CONFIG);
+  await refreshGlobalMood(engine, false);
+  state.engine = engine;
+  return engine;
+}
+
 function resetRuntimeState(state: PersonaRuntimeState): void {
-  state.lastLateNightTrigger = 0;
   resetErrorStreak(state.repeatedErrors);
   state.pendingImplicitAcceptance = false;
   state.currentAgentHadNegativeEvent = false;

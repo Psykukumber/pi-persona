@@ -1,10 +1,5 @@
-// ============================================================
-// pi-persona — 灵魂加载器
-// 自定义方式: <agentDir>/IDENTIFY.md（元数据）+ <agentDir>/SOUL.md（散文正文）
-//             + <agentDir>/USER.md（用户自愿维护的偏好与上下文）
-// agentDir 由 pi 的 getAgentDir() 决定：PI_CODING_AGENT_DIR，否则 ~/.pi/agent
-// 如果该位置没有 SOUL.md，则不加载/注入灵魂
-// ============================================================
+// pi-persona — CLI persona documents and strict YAML metadata loading.
+// Paths follow getAgentDir(); only missing files are optional, never malformed documents.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -23,237 +18,136 @@ type FileStamp =
   | { exists: false };
 
 interface SoulCacheStamp {
+  agentDir: string;
   soul: FileStamp;
   identify: FileStamp;
   userProfile: FileStamp;
 }
 
-// ==============================================================
-// 文件路径
-// ==============================================================
-
-function userIdentifyFile(): string {
-  return path.join(getAgentDir(), "IDENTIFY.md");
-}
-
-function userSoulFile(): string {
-  return path.join(getAgentDir(), "SOUL.md");
-}
-
-function userProfileFile(): string {
-  return path.join(getAgentDir(), "USER.md");
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 function getFileStamp(filePath: string): FileStamp {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return { exists: false };
-
-    return {
-      exists: true,
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-    };
-  } catch {
-    return { exists: false };
+    if (!stat.isFile()) throw new Error(`[pi-persona] Expected a file: ${filePath}`);
+    return { exists: true, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch (error) {
+    if (isMissing(error)) return { exists: false };
+    throw error;
   }
 }
 
-function getSoulCacheStamp(): SoulCacheStamp {
+function getSoulCacheStamp(agentDir: string): SoulCacheStamp {
   return {
-    soul: getFileStamp(userSoulFile()),
-    identify: getFileStamp(userIdentifyFile()),
-    userProfile: getFileStamp(userProfileFile()),
+    agentDir,
+    soul: getFileStamp(path.join(agentDir, "SOUL.md")),
+    identify: getFileStamp(path.join(agentDir, "IDENTIFY.md")),
+    userProfile: getFileStamp(path.join(agentDir, "USER.md")),
   };
 }
 
 function sameFileStamp(a: FileStamp, b: FileStamp): boolean {
   if (a.exists !== b.exists) return false;
   if (!a.exists || !b.exists) return true;
-
   return a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
 function sameSoulCacheStamp(a: SoulCacheStamp | undefined, b: SoulCacheStamp): boolean {
-  if (!a) return false;
-
-  return (
+  return !!a && a.agentDir === b.agentDir &&
     sameFileStamp(a.soul, b.soul) &&
     sameFileStamp(a.identify, b.identify) &&
-    sameFileStamp(a.userProfile, b.userProfile)
-  );
+    sameFileStamp(a.userProfile, b.userProfile);
 }
 
-// ==============================================================
-// 解析 frontmatter（IDENTIFY.md / SOUL.md 共用）
-// ==============================================================
-
-const NUMERIC_KEYS = [
-  "openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism",
-  "formality", "tsundere", "sarcasm",
-];
-
-class UnsafeFrontmatterError extends Error {
-  constructor() {
-    super("[pi-persona] 只支持 YAML frontmatter，已忽略不安全或不完整的 frontmatter。");
-  }
-}
-
-/**
- * gray-matter 会根据 `---js` / `---javascript` 选择可执行的 JS 引擎（内部 eval）。
- * 只允许 YAML，并在 gray-matter 剥离 BOM 之前先剥离，保证校验的就是它要解析的文本。
- */
-function parseSafeMatter(raw: string): matter.GrayMatterFile<string> {
+/** Validate before gray-matter can select an executable engine, including after a BOM. */
+function parseSafeMatter(raw: string, filePath: string): matter.GrayMatterFile<string> {
   const content = raw.replace(/^\uFEFF/, "");
   if (/^---(?!-)/.test(content) && !/^---(?:\r?\n|$)/.test(content)) {
-    throw new UnsafeFrontmatterError();
+    throw new Error(`[pi-persona] Only YAML frontmatter is supported in ${filePath}`);
   }
   if (/^---(?:\r?\n|$)/.test(content) && !/^---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/.test(content)) {
-    throw new UnsafeFrontmatterError();
+    throw new Error(`[pi-persona] Unterminated YAML frontmatter in ${filePath}`);
   }
-  return matter(content, {
+  const parsed = matter(content, {
     language: "yaml",
-    engines: { javascript: () => { throw new UnsafeFrontmatterError(); } },
+    engines: { javascript: () => { throw new Error("Executable persona frontmatter is forbidden"); } },
   });
+  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
+    throw new Error(`[pi-persona] Invalid persona metadata in ${filePath}`);
+  }
+  return parsed;
 }
 
-function parseMdFrontmatter(raw: string, onWarning?: SoulWarningSink): Record<string, any> {
+function readDocument(filePath: string): matter.GrayMatterFile<string> {
+  let raw: string;
   try {
-    const parsed = parseSafeMatter(raw);
-    const fm: Record<string, any> = parsed.data as Record<string, any>;
-    // 数值字段转换。非法值不再静默变成 0.5，而是提示并交给 DEFAULT_TRAITS。
-    for (const key of NUMERIC_KEYS) {
-      const value = fm[key];
-      if (value === undefined) continue;
+    raw = fs.readFileSync(filePath, "utf-8");
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    raw = "";
+  }
+  return parseSafeMatter(raw, filePath);
+}
 
-      const n = typeof value === "number" ? value : Number(value);
-      if (!Number.isFinite(n) || n < 0 || n > 1) {
-        onWarning?.(
-          `[pi-persona] IDENTIFY.md 字段 ${key} 必须是 0 到 1 之间的数字，当前值 ${JSON.stringify(value)} 无效，已使用默认值。`,
-        );
-        delete fm[key];
-        continue;
-      }
-
-      fm[key] = n;
+function buildTraits(metadata: Record<string, unknown>): SoulTraits {
+  const traits = { ...DEFAULT_TRAITS };
+  for (const key of Object.keys(traits) as (keyof SoulTraits)[]) {
+    const value = metadata[key];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error(`[pi-persona] IDENTIFY.md trait ${key} must be a number between 0 and 1`);
     }
-    return fm;
-  } catch (err) {
-    if (err instanceof UnsafeFrontmatterError) onWarning?.(err.message);
-    return {};
+    traits[key] = value;
   }
+  return traits;
 }
 
-/**
- * 读取 .md 文件的正文（跳过 --- frontmatter ---），使用 gray-matter
- */
-function readMdBody(filePath: string, onWarning?: SoulWarningSink): string | null {
-  try {
-    const raw = fs.readFileSync(filePath, "utf-8");
-    return parseSafeMatter(raw).content.trim() || null;
-  } catch (err) {
-    if (err instanceof UnsafeFrontmatterError) onWarning?.(err.message);
-    return null;
+function buildSoul(metadata: Record<string, unknown>, systemPrompt: string, userProfile: string): SoulDefinition {
+  const traits = buildTraits(metadata);
+  for (const key of ["name", "emoji", "description"]) {
+    const value = metadata[key];
+    if (value !== undefined && (typeof value !== "string" || (key !== "description" && !value.trim()))) {
+      throw new Error(`[pi-persona] IDENTIFY.md metadata ${key} must be ${key === "description" ? "a string" : "a nonempty string"}`);
+    }
   }
-}
-
-// ==============================================================
-// traits 构建 (DRY)
-// ==============================================================
-
-function buildTraits(fm: Record<string, any>): SoulTraits {
   return {
-    openness: fm.openness ?? DEFAULT_TRAITS.openness,
-    conscientiousness: fm.conscientiousness ?? DEFAULT_TRAITS.conscientiousness,
-    extraversion: fm.extraversion ?? DEFAULT_TRAITS.extraversion,
-    agreeableness: fm.agreeableness ?? DEFAULT_TRAITS.agreeableness,
-    neuroticism: fm.neuroticism ?? DEFAULT_TRAITS.neuroticism,
-    formality: fm.formality ?? DEFAULT_TRAITS.formality,
-    tsundere: fm.tsundere ?? DEFAULT_TRAITS.tsundere,
-    sarcasm: fm.sarcasm ?? DEFAULT_TRAITS.sarcasm,
-  };
-}
-
-// ==============================================================
-// 从用户级 IDENTIFY.md + SOUL.md + USER.md 构建 SoulDefinition
-// ============================================================== 
-
-function buildSoul(
-  metadata: Record<string, any>,
-  systemPrompt: string,
-  userProfile?: string,
-): SoulDefinition {
-  return {
-    name: metadata.name ?? "Soul",
-    emoji: metadata.emoji ?? "󰊠",
-    description: metadata.description ?? "用户自定义灵魂",
-    traits: buildTraits(metadata),
+    name: metadata.name === undefined ? "Soul" : (metadata.name as string).trim(),
+    emoji: metadata.emoji as string ?? "󰊠",
+    description: metadata.description as string ?? "用户自定义灵魂",
+    traits,
     systemPrompt,
     ...(userProfile ? { userProfile } : {}),
   };
 }
 
-// ==============================================================
-// 缓存与公开 API
-// ==============================================================
+let cachedSoul: SoulDefinition | null | undefined;
+let cachedStamp: SoulCacheStamp | undefined;
 
-let cachedSoul: SoulDefinition | null | undefined = undefined;
-let cachedWarnings: string[] = [];
-let cachedStamp: SoulCacheStamp | undefined = undefined;
-
-/** 清除灵魂缓存，/persona reload 时调用 */
+/** 清除灵魂缓存，/persona reload 时调用。 */
 export function invalidateSoulCache(): void {
   cachedSoul = undefined;
-  cachedWarnings = [];
   cachedStamp = undefined;
 }
 
 /**
- * 加载当前唯一灵魂。
- *
- * 只读取 ~/.pi/agent/SOUL.md：
- * - 如果 SOUL.md 不存在或正文为空，不加载任何灵魂
- * - 如果 IDENTIFY.md 存在，使用 IDENTIFY.md frontmatter 作为元数据
- * - 如果 IDENTIFY.md 不存在，使用默认元数据
- * - 如果 USER.md 存在且正文非空，作为用户自愿维护的帮助上下文注入
- *
- * IDENTIFY.md 中的 id 字段会被忽略；当前实现不再需要唯一 id。
+ * Read SOUL / IDENTIFY / USER from the CLI agent directory.
+ * Missing or empty SOUL disables the persona, but never masks invalid companion documents.
+ * The warning option remains API-compatible; invalid documents now throw instead of warning.
  */
-export function loadSoul(options: LoadSoulOptions = {}): SoulDefinition | null {
-  const currentStamp = getSoulCacheStamp();
+export function loadSoul(_options: LoadSoulOptions = {}): SoulDefinition | null {
+  const agentDir = path.resolve(getAgentDir());
+  const currentStamp = getSoulCacheStamp(agentDir);
+  if (cachedSoul !== undefined && sameSoulCacheStamp(cachedStamp, currentStamp)) return cachedSoul;
 
-  if (cachedSoul !== undefined && sameSoulCacheStamp(cachedStamp, currentStamp)) {
-    for (const warning of cachedWarnings) options.onWarning?.(warning);
-    return cachedSoul;
-  }
+  const soul = readDocument(path.join(agentDir, "SOUL.md"));
+  const identify = readDocument(path.join(agentDir, "IDENTIFY.md"));
+  const user = readDocument(path.join(agentDir, "USER.md"));
+  const definition = buildSoul(identify.data, soul.content.trim(), user.content.trim());
 
-  const warnings: string[] = [];
-  const onWarning = (message: string) => {
-    warnings.push(message);
-    options.onWarning?.(message);
-  };
-
-  const soulPath = userSoulFile();
-  const systemPrompt = readMdBody(soulPath, onWarning);
-  if (!systemPrompt) {
-    cachedWarnings = warnings;
-    cachedSoul = null;
-    cachedStamp = currentStamp;
-    return null;
-  }
-
-  let metadata: Record<string, any> = {};
-  try {
-    const identifyRaw = fs.readFileSync(userIdentifyFile(), "utf-8");
-    metadata = parseMdFrontmatter(identifyRaw, onWarning);
-  } catch {
-    metadata = {};
-  }
-
-  const userProfile = readMdBody(userProfileFile(), onWarning) ?? undefined;
-
-  cachedWarnings = warnings;
-  cachedSoul = buildSoul(metadata, systemPrompt, userProfile);
+  // Publish the cache only after every document and metadata field has validated.
+  cachedSoul = definition.systemPrompt ? definition : null;
   cachedStamp = currentStamp;
   return cachedSoul;
 }

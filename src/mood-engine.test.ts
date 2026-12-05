@@ -74,6 +74,36 @@ test("tick keeps intensity fixed when emotion updates are disabled", () => {
   assert.equal(engine.state.intensity, 0.9);
 });
 
+test("disabled automatic events preserve coordinates, history, and persistence", () => {
+  const engine = createEngine();
+  engine.persistent.emotionUpdatesEnabled = false;
+  engine.restoreState(45, 0.9, Date.now() - 60_000);
+  const lastInteraction = engine.persistent.lastInteraction;
+
+  const change = engine.processEvent({
+    trigger: "user_correction",
+    ...DEFAULT_EMOTION_CONFIG.triggers.user_correction,
+  });
+
+  assert.equal(engine.state.angle, 45);
+  assert.equal(engine.state.intensity, 0.9);
+  assert.deepEqual(engine.state.history, []);
+  assert.equal(engine.persistent.lastInteraction, lastInteraction);
+  assert.equal(change.notify, false);
+  assert.equal(change.intensityChange, 0);
+});
+
+test("manual emotion setting remains available with automatic changes disabled", () => {
+  const engine = createEngine();
+  engine.persistent.emotionUpdatesEnabled = false;
+  engine.setEmotion("anger", 0.8, "manual_set");
+  engine.tick(Date.now() + 60_000);
+
+  assert.equal(engine.state.angle, 270);
+  assert.equal(engine.state.intensity, 0.8);
+  assert.equal(engine.state.history.at(-1)?.trigger, "manual_set");
+});
+
 test("tick gradually decays intensity from above baseline", () => {
   const engine = createEngine();
   const lastInteraction = Date.now();

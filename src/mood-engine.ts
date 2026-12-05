@@ -63,6 +63,15 @@ export class MoodEngine {
     const now = Date.now();
 
     this.tick(now);
+    if (!this.persistent.emotionUpdatesEnabled) {
+      return {
+        previousAngle: prevAngle,
+        newAngle: prevAngle,
+        intensityChange: 0,
+        catchphrase: this.getCurrentEntry().phrase,
+        notify: false,
+      };
+    }
 
     // 1. 调制力度
     const modulatedForce = this.modulateForce(event);

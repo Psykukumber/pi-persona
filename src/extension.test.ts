@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -46,20 +47,22 @@ function runtime() {
   } as unknown as ExtensionAPI);
   const ctx = { hasUI: false, sessionManager: session, hasPendingMessages: () => queued.pending };
   const run = async (name: string, event: unknown = {}) => {
-    const result = await hooks.get(name)!(event, ctx);
-    const message = (result as { message?: MoodMessage } | undefined)?.message;
+    const sections: Record<string, string> = {};
+    const prepared = name === "before_agent_start" ? { ...(event as object), systemPromptOptions: { sections, customPrompt: (event as { customPrompt?: string }).customPrompt } } : event;
+    const result = await hooks.get(name)!(prepared, ctx) as { systemPrompt?: string; message?: MoodMessage } | undefined;
+    const message = result?.message;
     if (name === "before_agent_start" && message) {
       session.appendCustomMessageEntry(message.customType, message.content, message.display);
     }
-    return result as { systemPrompt?: string; message?: MoodMessage } | undefined;
+    return { ...result, persona: sections.persona, sections };
   };
   return Object.assign(run, { session, sent, queued });
 }
 
 const start = (messageType: "user" | "custom" = "user", prompt = "next task") =>
   messageType === "user"
-    ? { messageType, prompt, systemPrompt: "Stable system" }
-    : { messageType, message: {}, systemPrompt: "Stable system" };
+    ? { messageType, prompt }
+    : { messageType, message: {} };
 
 test("mood is a hidden appended snapshot, never part of the system prompt", async () => {
   await withAgentDir(async (agentDir) => {
@@ -68,20 +71,69 @@ test("mood is a hidden appended snapshot, never part of the system prompt", asyn
     await run("session_start");
 
     const first = await run("before_agent_start", start());
-    assert.match(first!.systemPrompt!, /A helpful familiar\./);
-    assert.doesNotMatch(first!.systemPrompt!, /## Your Current Emotion|%/);
+    assert.equal(first!.systemPrompt, undefined, "a forced prompt would be unrecorded and collapse section patches");
+    assert.match(first!.persona!, /A helpful familiar\./);
+    assert.match(first!.persona!, /LANGUAGE RULE/);
+    assert.match(first!.persona!, /DATE AWARENESS/);
+    assert.match(first!.persona!, /PERSONALITY EVOLUTION/);
+    assert.ok(first!.persona!.includes(path.join(agentDir, "SOUL.md")));
+    assert.equal(first!.sections.preamble, undefined);
+    assert.doesNotMatch(first!.persona!, /## Your Current Emotion|%/);
     assert.equal(first!.message?.display, false);
     assert.match(first!.message!.content, /## Your Current Emotion/);
 
     const second = await run("before_agent_start", start());
-    assert.equal(second!.systemPrompt, first!.systemPrompt, "the cached prefix stays identical");
+    assert.equal(second!.persona, first!.persona, "the cached prefix stays identical");
     assert.equal(second!.message, undefined, "an unchanged mood is not appended again");
 
     await updatePersistentState((state) => ({ ...state, lastAngle: 270, lastIntensity: 0.9, lastInteraction: Date.now() }));
     const third = await run("before_agent_start", start());
-    assert.equal(third!.systemPrompt, first!.systemPrompt);
+    assert.equal(third!.persona, first!.persona);
     assert.ok(third!.message, "a changed mood appends a new snapshot");
     assert.notEqual(third!.message.content, first!.message!.content);
+  });
+});
+
+test("persona section is accepted and rendered by the installed Pi prompt builder", async () => {
+  await withAgentDir(async (agentDir) => {
+    writeFileSync(path.join(agentDir, "SOUL.md"), "A helpful familiar.");
+    const run = runtime();
+    await run("session_start");
+    const result = await run("before_agent_start", start());
+    const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+    const builderPath = path.join(path.dirname(piEntry), "core/system-prompt.js");
+    const { buildSystemPromptSections } = await import(pathToFileURL(builderPath).href);
+    const sections = buildSystemPromptSections({ cwd: agentDir, sections: result.sections });
+    assert.match(sections.preamble, /expert coding assistant/);
+    assert.match(sections.persona, /^<persona>\n[\s\S]*A helpful familiar\.[\s\S]*\n<\/persona>$/);
+    assert.doesNotMatch(sections.persona, /## Your Current Emotion/);
+  });
+});
+
+test("custom SYSTEM.md retains its preamble while mood still reaches the model", async () => {
+  await withAgentDir(async (agentDir) => {
+    writeFileSync(path.join(agentDir, "SOUL.md"), "A helpful familiar.");
+    const run = runtime();
+    await run("session_start");
+    const result = await run("before_agent_start", { ...start(), customPrompt: "My custom identity" });
+    assert.equal(result.persona, undefined);
+    assert.equal(result.sections.persona, undefined);
+    assert.equal(result.message?.customType, "persona-mood");
+  });
+});
+
+test("removed or empty soul disables both identity and mood on subsequent hooks", async () => {
+  await withAgentDir(async (agentDir) => {
+    writeFileSync(path.join(agentDir, "SOUL.md"), "A helpful familiar.");
+    const run = runtime();
+    await run("session_start");
+    await run("before_agent_start", start());
+    writeFileSync(path.join(agentDir, "SOUL.md"), "");
+    const result = await run("before_agent_start", start());
+    assert.equal(result.persona, undefined);
+    assert.equal(result.message, undefined);
+    await run("tool_result", { toolName: "bash", input: { command: "bun test" }, structuredContent: { exit_code: 0 } });
+    assert.equal(restorePersistentState().history.length, 0);
   });
 });
 
@@ -124,17 +176,15 @@ test("bash exit codes come from structuredContent, and custom runs never count a
   });
 });
 
-test("executable or malformed frontmatter is never evaluated and disables the soul", async () => {
+test("executable or malformed frontmatter is rejected and never evaluated", async () => {
   await withAgentDir(async (agentDir) => {
     const probe = globalThis as typeof globalThis & { __personaUnsafe?: boolean };
-    const warnings: string[] = [];
     for (const fence of ["---js", "---javascript", "\uFEFF---javascript"]) {
       invalidateSoulCache();
       writeFileSync(path.join(agentDir, "SOUL.md"), `${fence}\n(globalThis.__personaUnsafe = true, {})\n---\nBody`);
-      assert.equal(loadSoul({ onWarning: (message) => warnings.push(message) }), null);
+      assert.throws(() => loadSoul(), /YAML|frontmatter/);
       assert.equal(probe.__personaUnsafe, undefined);
     }
-    assert.equal(warnings.length, 3);
 
     invalidateSoulCache();
     writeFileSync(path.join(agentDir, "SOUL.md"), "Body");
