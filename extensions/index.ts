@@ -7,13 +7,16 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { MoodEngine } from "../src/mood-engine.js";
+import { soulPreamble } from "../src/preamble.js";
 import {
   restorePersistentState,
 } from "../src/persistence.js";
 import { applyGlobalMoodEvent, refreshGlobalMood } from "../src/global-mood.js";
 import { loadSoul } from "../src/soul-loader.js";
-import { getFooterStatusText, tickAndGetFooterText } from "../src/footer.js";
+import { getFooterStatusText } from "../src/footer.js";
 import { registerPersonaCommands } from "../src/commands.js";
 import {
   createRepeatedErrorState,
@@ -34,18 +37,16 @@ import type { RepeatedErrorState } from "../src/triggers.js";
 
 interface PersonaRuntimeState {
   engine: MoodEngine | null;
-  lastLateNightTrigger: number;
   repeatedErrors: RepeatedErrorState;
   pendingImplicitAcceptance: boolean;
   currentAgentHadNegativeEvent: boolean;
 }
 
-const LATE_NIGHT_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
+const MOOD_MESSAGE_TYPE = "persona-mood";
 
 export default function personaExtension(pi: ExtensionAPI) {
   const state: PersonaRuntimeState = {
     engine: null,
-    lastLateNightTrigger: 0,
     repeatedErrors: createRepeatedErrorState(),
     pendingImplicitAcceptance: false,
     currentAgentHadNegativeEvent: false,
@@ -81,9 +82,8 @@ export default function personaExtension(pi: ExtensionAPI) {
       persistent.lastInteraction,
     );
 
-    // Apply natural decay against the freshest on-disk state inside the global lock and write
-    // it back, so concurrent processes cannot overwrite each other with stale snapshots.
-    await refreshGlobalMood(state.engine, true);
+    // Read the latest state without writing back natural decay or shifting its anchor.
+    await refreshGlobalMood(state.engine, false);
 
     if (ctx.hasUI) {
       ctx.ui.setStatus("soul-mood", getFooterStatusText(state.engine));
@@ -93,7 +93,7 @@ export default function personaExtension(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     if (state.engine) {
-      await refreshGlobalMood(state.engine, true);
+      await refreshGlobalMood(state.engine, false);
     }
     state.engine = null;
     resetRuntimeState(state);
@@ -110,13 +110,15 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    const engine = state.engine;
-    if (!engine || event.toolName !== "bash") return;
+    if (event.toolName !== "bash") return;
+    const engine = await refreshRuntimeEngine(state);
+    if (!engine) return;
 
     const input = event.input as { command?: string } | undefined;
     const command = input?.command ?? "";
-    const details = event.details as { exitCode?: number } | undefined;
-    const exitCode = details?.exitCode;
+    // Pi 1.x reports the exit code in structuredContent, not details.
+    const result = event.structuredContent as { exit_code?: number } | undefined;
+    const exitCode = result?.exit_code;
     const isError = event.isError || false;
     const hasFailed = isError || (exitCode !== undefined && exitCode !== 0);
 
@@ -140,7 +142,7 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
   });
 
   pi.on("agent_end", async (event, ctx) => {
-    const engine = state.engine;
+    const engine = await refreshRuntimeEngine(state);
     if (!engine) return;
 
     let sawUserMessage = false;
@@ -183,39 +185,31 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
         DEFAULT_EMOTION_CONFIG,
         engine.soul.traits.extraversion,
       );
-      if (lateEvent) {
-        const now = Date.now();
-        if (now - state.lastLateNightTrigger >= LATE_NIGHT_COOLDOWN_MS) {
-          state.lastLateNightTrigger = now;
-          await applyAndNotify(engine, lateEvent, ctx);
-        }
-      }
+      if (lateEvent) await applyAndNotify(engine, lateEvent, ctx);
     }
 
-    await refreshGlobalMood(engine, true);
+    await refreshGlobalMood(engine, false);
     if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
     resetErrorStreak(state.repeatedErrors);
   });
 
   pi.on("turn_end", async (_event, ctx) => {
-    const engine = state.engine;
+    const engine = await refreshRuntimeEngine(state);
     if (!engine) return;
-    if (ctx.hasUI) ctx.ui.setStatus("soul-mood", tickAndGetFooterText(engine));
+    if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
   });
 
   pi.on("before_agent_start", async (event: BeforeAgentStartEvent, ctx) => {
-    const soulDef = loadSoul();
-    if (!soulDef) {
+    const engine = await refreshRuntimeEngine(state);
+    if (!engine) {
       state.engine = null;
       resetRuntimeState(state);
       if (ctx.hasUI) ctx.ui.setStatus("soul-mood", "");
       return;
     }
 
-    let engine = state.engine;
-    // Idle custom-message runs are not user feedback. The property guard also
-    // supports older Pi versions whose event had no messageType discriminant.
-    if (engine && state.pendingImplicitAcceptance && "prompt" in event) {
+    // Only a new user prompt can express implicit acceptance, not a background custom turn.
+    if (event.messageType === "user" && state.pendingImplicitAcceptance) {
       const explicitUserEvent = detectExplicitUserFeedback(
         event.prompt,
         DEFAULT_EMOTION_CONFIG,
@@ -233,26 +227,23 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
       }
     }
 
-    if (!engine) {
-      const persistent = restorePersistentState();
-      engine = new MoodEngine(soulDef, persistent, DEFAULT_EMOTION_CONFIG);
-      engine.restoreState(
-        persistent.lastAngle,
-        persistent.lastIntensity,
-        persistent.lastInteraction,
-      );
-      state.engine = engine;
-    } else {
-      engine.soul = soulDef;
-    }
-
-    await refreshGlobalMood(engine, true);
     if (ctx.hasUI) ctx.ui.setStatus("soul-mood", getFooterStatusText(engine));
 
-    const addition = engine.getSystemPromptAddition();
-    return {
-      systemPrompt: event.systemPrompt + "\n\n---\n\n" + addition + "\n\n---",
-    };
+    // Patch only the persona section, preserving Pi's other sections and their session records.
+    if (!event.systemPromptOptions.customPrompt) {
+      event.systemPromptOptions.sections.persona = soulPreamble(engine.soul, join(getAgentDir(), "SOUL.md"), new Date());
+    }
+    return { message: moodMessage(engine, ctx) };
+  });
+
+  pi.on("session_compact", async (event, ctx) => {
+    // Retries and queued continuations may skip before_agent_start after compaction drops the mood.
+    // Restore it only on an existing continuation; ordinary compaction must not start a new turn.
+    if (!event.willRetry && !ctx.hasPendingMessages()) return;
+    const engine = await refreshRuntimeEngine(state);
+    if (!engine) return;
+    const message = moodMessage(engine, ctx);
+    if (message) pi.sendMessage(message, { deliverAs: "steer" });
   });
 }
 
@@ -260,11 +251,39 @@ function registerAllHooks(pi: ExtensionAPI, state: PersonaRuntimeState): void {
 // Helpers
 // ==============================================================
 
+async function refreshRuntimeEngine(state: PersonaRuntimeState): Promise<MoodEngine | null> {
+  const soul = loadSoul();
+  if (!soul) {
+    state.engine = null;
+    resetRuntimeState(state);
+    return null;
+  }
+  const engine = new MoodEngine(soul, restorePersistentState(), DEFAULT_EMOTION_CONFIG);
+  await refreshGlobalMood(engine, false);
+  state.engine = engine;
+  return engine;
+}
+
 function resetRuntimeState(state: PersonaRuntimeState): void {
-  state.lastLateNightTrigger = 0;
   resetErrorStreak(state.repeatedErrors);
   state.pendingImplicitAcceptance = false;
   state.currentAgentHadNegativeEvent = false;
+}
+
+/**
+ * Append a snapshot only if the latest one in the current branch differs or is missing.
+ * The session projection accounts for branching and compaction without rewriting cached history.
+ */
+function moodMessage(engine: MoodEngine, ctx: ExtensionContext) {
+  const content = engine.getEmotionPrompt();
+  const messages = ctx.sessionManager.buildSessionProjection().messages;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role !== "custom" || message.customType !== MOOD_MESSAGE_TYPE) continue;
+    if (message.content === content) return undefined;
+    break;
+  }
+  return { customType: MOOD_MESSAGE_TYPE, content, display: false };
 }
 
 function extractUserText(content: Extract<AgentEndEvent["messages"][number], { role: "user" }>["content"]): string {

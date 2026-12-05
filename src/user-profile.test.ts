@@ -15,9 +15,8 @@ function withTemporaryHome(fn: (home: string) => void): void {
 
   try {
     process.env.HOME = home;
-    // The agent directory wins over HOME, so a developer with it exported
-    // would otherwise run these against their real one.
-    delete process.env.PI_CODING_AGENT_DIR;
+    // Explicitly isolate the SDK path: os.homedir() may retain the real HOME under Bun.
+    process.env.PI_CODING_AGENT_DIR = path.join(home, ".pi", "agent");
     invalidateSoulCache();
     fn(home);
   } finally {
@@ -112,29 +111,13 @@ test("USER.md changes invalidate the cached soul", () => {
   });
 });
 
-test("loadSoul validates metadata types and numeric traits", () => {
+test("loadSoul recovers after invalid metadata is repaired", () => {
   withTemporaryHome((home) => {
     writeAgentFile(home, "SOUL.md", "Soul body");
-    writeAgentFile(home, "IDENTIFY.md", "---\nname: [bad]\nemoji: 42\ndescription: false\nopenness: null\nformality: false\nsarcasm: ''\nagreeableness: '0.7'\n---");
-    const warnings: string[] = [];
-    const soul = loadSoul({ onWarning: (warning) => warnings.push(warning) });
-    assert.equal(soul?.name, "Soul");
-    assert.equal(soul?.description, "User-defined soul");
-    assert.equal(typeof soul?.emoji, "string");
-    assert.equal(soul?.traits.agreeableness, 0.7);
-    assert.equal(warnings.length, 3);
-  });
-});
-
-test("invalid IDENTIFY metadata warns and uses defaults without disabling the soul", () => {
-  withTemporaryHome((home) => {
-    writeAgentFile(home, "SOUL.md", "---\nignored: [\n---\nSoul body");
-    writeAgentFile(home, "IDENTIFY.md", "---\nname: [\n---");
-    const warnings: string[] = [];
-    const soul = loadSoul({ onWarning: (warning) => warnings.push(warning) });
-    assert.equal(soul?.name, "Soul");
-    assert.equal(soul?.systemPrompt, "Soul body");
-    assert.equal(warnings.length, 1);
+    writeAgentFile(home, "IDENTIFY.md", "---\nagreeableness: '0.7'\n---");
+    assert.throws(() => loadSoul(), /IDENTIFY\.md trait agreeableness/);
+    writeAgentFile(home, "IDENTIFY.md", "---\nagreeableness: 0.7\n---");
+    assert.equal(loadSoul()?.traits.agreeableness, 0.7);
   });
 });
 
@@ -145,15 +128,23 @@ test("MoodEngine injects user profile as a separate human-context section", () =
     DEFAULT_EMOTION_CONFIG,
   );
 
-  const prompt = engine.getSystemPromptAddition();
+  const prompt = engine.getPersonaPrompt();
 
   assert.match(prompt, /## Your Soul/);
   assert.match(prompt, /## The Human You're Helping/);
   assert.match(prompt, /user-maintained context and preferences/);
   assert.match(prompt, /Name: Sam/);
-  assert.match(prompt, /## Your Current Emotion/);
   assert.ok(prompt.indexOf("## Your Soul") < prompt.indexOf("## The Human You're Helping"));
-  assert.ok(prompt.indexOf("## The Human You're Helping") < prompt.indexOf("## Your Current Emotion"));
+});
+
+test("the stable persona prompt carries no mood, and mood snapshots carry no percentage", () => {
+  const engine = new MoodEngine(createSoul(), createPersistentState(), DEFAULT_EMOTION_CONFIG);
+
+  assert.doesNotMatch(engine.getPersonaPrompt(), /## Your Current Emotion/);
+  assert.doesNotMatch(engine.getPersonaPrompt(), /Test soul/);
+  const emotion = engine.getEmotionPrompt();
+  assert.match(emotion, /## Your Current Emotion/);
+  assert.doesNotMatch(emotion, /%/);
 });
 
 test("MoodEngine does not inject human-context section without userProfile", () => {
@@ -163,5 +154,5 @@ test("MoodEngine does not inject human-context section without userProfile", () 
     DEFAULT_EMOTION_CONFIG,
   );
 
-  assert.doesNotMatch(engine.getSystemPromptAddition(), /## The Human You're Helping/);
+  assert.doesNotMatch(engine.getPersonaPrompt(), /## The Human You're Helping/);
 });

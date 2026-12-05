@@ -2,26 +2,16 @@
 // pi-persona — persistence
 // ============================================================
 import * as fs from "node:fs";
-import { promises as fsp } from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { atomicWrite, isMissing, withPersonaLock } from "./storage.js";
 import type { Emotion, PersistentEmotionSnapshot, PersistentState } from "./types.js";
 
 function stateFile(): string {
   return path.join(getAgentDir(), "mood-state.json");
 }
 
-function lockDir(): string {
-  return path.join(getAgentDir(), "mood-state.lock");
-}
-
-function lockOwnerFile(): string {
-  return path.join(lockDir(), "owner.json");
-}
 const FUTURE_INTERACTION_TOLERANCE_MS = 5 * 60 * 1000;
-const LOCK_TIMEOUT_MS = 3000;
-const STALE_LOCK_MS = 30_000;
-const LOCK_RETRY_MS = 50;
 export const MAX_PERSISTENT_HISTORY = 50;
 
 const EMOTIONS = new Set<Emotion>([
@@ -118,9 +108,12 @@ function parsePersistentState(data: unknown, now: number = Date.now()): Persiste
     typeof state.nextHistorySequence !== "number" ||
     !Number.isInteger(state.nextHistorySequence) ||
     state.nextHistorySequence < 1 ||
+    (state.emotionUpdatesEnabled !== undefined && typeof state.emotionUpdatesEnabled !== "boolean") ||
     !Number.isFinite(state.lastInteraction) ||
     !Number.isFinite(state.lastAngle) ||
-    !Number.isFinite(state.lastIntensity)
+    !Number.isFinite(state.lastIntensity) ||
+    (state.lastLateNightTrigger !== undefined &&
+      (typeof state.lastLateNightTrigger !== "number" || !Number.isFinite(state.lastLateNightTrigger) || state.lastLateNightTrigger < 0))
   ) {
     return null;
   }
@@ -141,6 +134,7 @@ function parsePersistentState(data: unknown, now: number = Date.now()): Persiste
     lastAngle: normalizeAngle(state.lastAngle),
     lastIntensity: clamp(state.lastIntensity, 0, 1),
     emotionUpdatesEnabled: typeof state.emotionUpdatesEnabled === "boolean" ? state.emotionUpdatesEnabled : true,
+    ...(state.lastLateNightTrigger === undefined ? {} : { lastLateNightTrigger: state.lastLateNightTrigger as number }),
     nextHistorySequence,
     history,
   };
@@ -158,183 +152,41 @@ function defaultPersistentState(now: number = Date.now()): PersistentState {
   };
 }
 
-function normalizePersistentState(state: PersistentState, now: number = Date.now()): PersistentState {
-  return parsePersistentState(state, now) ?? defaultPersistentState(now);
-}
-
-function readStateFile(): PersistentState | null {
-  try {
-    const raw = fs.readFileSync(stateFile(), "utf-8");
-    const data = JSON.parse(raw);
-    return parsePersistentState(data);
-  } catch {}
-  return null;
-}
-
-async function writeStateFileAtomically(state: PersistentState): Promise<void> {
-  const filePath = stateFile();
-  const dir = path.dirname(filePath);
-  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
-  await fsp.mkdir(dir, { recursive: true });
-  try {
-    await fsp.writeFile(tmp, JSON.stringify(state, null, 2), "utf-8");
-    await fsp.rename(tmp, filePath);
-  } catch (err) {
-    await fsp.rm(tmp, { force: true }).catch(() => {});
-    throw err;
-  }
+function normalizePersistentState(state: PersistentState): PersistentState {
+  const parsed = parsePersistentState(state);
+  if (!parsed) throw new Error("Invalid mood-state.json");
+  return parsed;
 }
 
 export function restorePersistentState(): PersistentState {
-  const state = readStateFile();
-
-  if (state) {
-    // angle/intensity/history are normalised on read; lastInteraction keeps a sane timestamp and
-    // the decay itself is computed by MoodEngine.restoreState().
-    return state;
-  }
-
-  return defaultPersistentState();
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
-  return err instanceof Error && "code" in err;
-}
-
-function isProcessAlive(pid: number): boolean {
+  let raw: string;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return isErrnoException(err) && err.code === "EPERM";
+    raw = fs.readFileSync(stateFile(), "utf-8");
+  } catch (error) {
+    if (isMissing(error)) return defaultPersistentState();
+    throw error;
   }
-}
-
-interface LockOwner {
-  pid: number;
-  token: string;
-  createdAt: number;
-}
-
-function createLockOwner(): LockOwner {
-  return {
-    pid: process.pid,
-    token: `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    createdAt: Date.now(),
-  };
-}
-
-function parseLockOwner(data: unknown): LockOwner | null {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const owner = data as Record<string, unknown>;
-  if (
-    typeof owner.pid !== "number" ||
-    !Number.isInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    typeof owner.token !== "string" ||
-    owner.token.length === 0 ||
-    typeof owner.createdAt !== "number" ||
-    !Number.isFinite(owner.createdAt)
-  ) {
-    return null;
-  }
-  return { pid: owner.pid, token: owner.token, createdAt: owner.createdAt };
-}
-
-async function readLockOwner(): Promise<LockOwner | null> {
-  const ownerRaw = await fsp.readFile(lockOwnerFile(), "utf-8");
-  return parseLockOwner(JSON.parse(ownerRaw));
-}
-
-async function clearStaleLockIfNeeded(now: number = Date.now()): Promise<void> {
-  try {
-    const owner = await readLockOwner();
-    if (!owner) throw new Error("Invalid lock owner");
-    if (!isProcessAlive(owner.pid)) {
-      await fsp.rm(lockDir(), { recursive: true, force: true });
-    }
-    return;
-  } catch {}
-
-  try {
-    const stat = await fsp.stat(lockDir());
-    if (now - stat.mtimeMs > STALE_LOCK_MS) {
-      await fsp.rm(lockDir(), { recursive: true, force: true });
-    }
-  } catch {}
-}
-
-async function releaseStateLock(owner: LockOwner): Promise<void> {
-  try {
-    const current = await readLockOwner();
-    if (current?.pid === owner.pid && current.token === owner.token) {
-      await fsp.rm(lockDir(), { recursive: true, force: true });
-    }
-  } catch (err) {
-    if (isErrnoException(err) && err.code === "ENOENT") return;
-    throw err;
-  }
-}
-
-async function acquireStateLock(): Promise<() => Promise<void>> {
-  const startedAt = Date.now();
-  const dir = lockDir();
-  await fsp.mkdir(path.dirname(dir), { recursive: true });
-
-  while (true) {
-    try {
-      await fsp.mkdir(dir);
-      const owner = createLockOwner();
-      try {
-        await fsp.writeFile(
-          lockOwnerFile(),
-          JSON.stringify(owner, null, 2),
-          "utf-8",
-        );
-      } catch (err) {
-        await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-        throw err;
-      }
-      return () => releaseStateLock(owner);
-    } catch (err) {
-      if (!isErrnoException(err) || err.code !== "EEXIST") throw err;
-      await clearStaleLockIfNeeded();
-      if (Date.now() - startedAt > LOCK_TIMEOUT_MS) {
-        throw new Error("Timed out acquiring mood-state lock");
-      }
-      await sleep(LOCK_RETRY_MS);
-    }
-  }
-}
-
-async function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
-  const release = await acquireStateLock();
-  try {
-    return await fn();
-  } finally {
-    await release().catch((err) => {
-      console.error("[pi-persona] Failed to release the state lock:", err);
-    });
-  }
+  return normalizePersistentState(JSON.parse(raw));
 }
 
 export async function updatePersistentState(
   updater: (state: PersistentState) => PersistentState | Promise<PersistentState>,
 ): Promise<PersistentState> {
-  return withStateLock(async () => {
+  return withPersonaLock(async (dir) => {
     const current = restorePersistentState();
+    // Capture before the updater, which may mutate its input.
+    const original = JSON.stringify(current);
     const next = normalizePersistentState(await updater(current));
-    await writeStateFileAtomically(next);
+    if (JSON.stringify(next) !== original) {
+      await atomicWrite(dir, "mood-state.json", JSON.stringify(next, null, 2));
+    }
     return next;
   });
 }
 
+/** Kept for API compatibility; atomic replacement makes reads lock-free. */
 export async function readPersistentStateLocked(): Promise<PersistentState> {
-  return withStateLock(async () => restorePersistentState());
+  return restorePersistentState();
 }
 
 /** Sync the engine's emotion coordinates into the persisted state, leaving history untouched. */

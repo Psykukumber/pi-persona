@@ -154,6 +154,7 @@ export interface PersistentState {
   lastAngle: number;
   lastIntensity: number;
   emotionUpdatesEnabled: boolean;
+  lastLateNightTrigger?: number;
   nextHistorySequence: number;
   history: PersistentEmotionSnapshot[];
 }

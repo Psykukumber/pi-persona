@@ -63,6 +63,15 @@ export class MoodEngine {
     const now = Date.now();
 
     this.tick(now);
+    if (!this.persistent.emotionUpdatesEnabled) {
+      return {
+        previousAngle: prevAngle,
+        newAngle: prevAngle,
+        intensityChange: 0,
+        catchphrase: this.getCurrentEntry().phrase,
+        notify: false,
+      };
+    }
 
     // 1. Modulate the force
     const modulatedForce = this.modulateForce(event);
@@ -362,16 +371,11 @@ export class MoodEngine {
   }
 
   // ==============================================================
-  // System prompt injection
+  // Prompt formatting
   // ==============================================================
 
-  getSystemPromptAddition(): string {
-    const emo = this.getCurrentEmotion();
-    const intensity = this.state.intensity;
-    const levelName = this.getLevelName();
-    const desc = this.getCurrentEntry().desc;
-    const compound = this.getCompoundLabel();
-
+  /** Stable persona text for the system prompt; it never changes with mood so the cached prefix survives. */
+  getPersonaPrompt(): string {
     const lines: string[] = [];
 
     lines.push(`## Your Soul`);
@@ -388,23 +392,31 @@ export class MoodEngine {
       lines.push("");
     }
 
-    lines.push(`## Your Current Emotion`);
-    lines.push(`${EMOTION_EMOJI[emo]} ${levelName} (intensity ${Math.round(intensity * 100)}%)`);
+    lines.push("Current emotion snapshots are supplied in conversation messages. Only the latest snapshot describes your current mood; earlier snapshots are historical, not cumulative instructions.");
+    lines.push("Your tone and style flow naturally from who you are and how you feel right now.");
+    return lines.join("\n");
+  }
+
+  /**
+   * Mood snapshot appended to the conversation. It carries only the level, never the exact
+   * percentage or a timestamp, so natural decay alone does not produce a new snapshot.
+   */
+  getEmotionPrompt(): string {
+    const emo = this.getCurrentEmotion();
+    const level = this.getCurrentLevel();
+    const compound = this.getCompoundLabel();
+    const lines = ["## Your Current Emotion", `${EMOTION_EMOJI[emo]} ${this.getLevelName()}`];
     if (compound) {
       lines.push(`This blends into something like "${compound}".`);
     }
-    lines.push(desc);
+    lines.push(this.getEmotionDesc());
 
-    const intensityHint = intensity < 0.25
+    const intensityHint = level === 1
       ? "The intensity is low — it's just a faint undercurrent, barely coloring your tone."
-      : intensity < 0.55
+      : level === 2
       ? "The intensity is moderate — you can feel it. It shapes your wording and rhythm, but doesn't dominate."
       : "The intensity is high — it's impossible to hide. Your tone, pace, even your punctuation are tinted by it. Don't announce it, but don't suppress it either.";
     lines.push(intensityHint);
-    lines.push("");
-
-    lines.push(`Your tone and style flow naturally from who you are and how you feel right now.`);
-
     return lines.join("\n");
   }
 }

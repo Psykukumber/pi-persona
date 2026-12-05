@@ -1,6 +1,6 @@
 {
   "name": "@smoose/pi-persona",
-  "version": "0.1.5",
+  "version": "0.2.2",
   "description": "A pi extension that adds persistent persona and emotional state to your coding agent",
   "type": "module",
   "scripts": {
@@ -22,14 +22,15 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/smoosex/pi-persona.git"
+    "url": "git+https://github.com/smoosex/pi-extensions.git",
+    "directory": "packages/pi-persona"
   },
-  "homepage": "https://github.com/smoosex/pi-persona",
+  "homepage": "https://github.com/smoosex/pi-extensions/tree/main/packages/pi-persona#readme",
   "bugs": {
-    "url": "https://github.com/smoosex/pi-persona/issues"
+    "url": "https://github.com/smoosex/pi-extensions/issues"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-coding-agent": ">=1.4.0",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
@@ -39,7 +40,7 @@
     "extensions"
   ],
   "devDependencies": {
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.4",
     "typescript": "^7.0.2"
   },
   "dependencies": {

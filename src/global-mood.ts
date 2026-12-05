@@ -10,13 +10,14 @@ const SESSION_ID = `${process.pid}-${Date.now()}-${Math.random().toString(36).sl
 let localEventCounter = 0;
 
 function restoreEngineFromPersistent(engine: MoodEngine): void {
+  const anchor = engine.persistent.lastInteraction;
   engine.restoreState(
     engine.persistent.lastAngle,
     engine.persistent.lastIntensity,
     engine.persistent.lastInteraction,
   );
   engine.state.history = engine.persistent.history.map(({ id: _id, sessionId: _sessionId, sequence: _sequence, ...snapshot }) => snapshot);
-  syncMoodToPersistent(engine);
+  engine.persistent.lastInteraction = anchor;
 }
 
 function replaceEnginePersistent(engine: MoodEngine, persistent: PersistentState): void {
@@ -25,6 +26,7 @@ function replaceEnginePersistent(engine: MoodEngine, persistent: PersistentState
   engine.persistent.lastAngle = persistent.lastAngle;
   engine.persistent.lastIntensity = persistent.lastIntensity;
   engine.persistent.emotionUpdatesEnabled = persistent.emotionUpdatesEnabled;
+  engine.persistent.lastLateNightTrigger = persistent.lastLateNightTrigger;
   engine.persistent.nextHistorySequence = persistent.nextHistorySequence;
   engine.persistent.history = persistent.history;
 }
@@ -46,86 +48,65 @@ function appendLatestHistorySnapshot(engine: MoodEngine): void {
   engine.persistent.nextHistorySequence = sequence + 1;
 }
 
-export async function refreshGlobalMood(engine: MoodEngine, persist: boolean): Promise<void> {
-  try {
-    if (persist) {
-      const next = await updatePersistentState((persistent) => {
-        replaceEnginePersistent(engine, persistent);
-        restoreEngineFromPersistent(engine);
-        return {
-          ...persistent,
-          lastInteraction: engine.persistent.lastInteraction,
-          lastAngle: engine.state.angle,
-          lastIntensity: engine.state.intensity,
-        };
-      });
-      replaceEnginePersistent(engine, next);
-      restoreEngineFromPersistent(engine);
-      return;
-    }
+/** Reads never persist decay, even for callers using the legacy persist flag. */
+export async function refreshGlobalMood(engine: MoodEngine, _persist: boolean): Promise<void> {
+  publishEngine(engine, await readPersistentStateLocked());
+}
 
-    const next = await readPersistentStateLocked();
-    replaceEnginePersistent(engine, next);
-    restoreEngineFromPersistent(engine);
-  } catch (err) {
-    console.error("[pi-persona] Failed to refresh global mood:", err);
-    if (persist) {
-      engine.tick();
-      syncMoodToPersistent(engine);
-    }
-  }
+function createEngine(engine: MoodEngine, persistent: PersistentState): MoodEngine {
+  const fresh = new MoodEngine(engine.soul, structuredClone(persistent), engine.emotionConfig);
+  restoreEngineFromPersistent(fresh);
+  return fresh;
+}
+
+function publishEngine(engine: MoodEngine, persistent: PersistentState): void {
+  const fresh = createEngine(engine, persistent);
+  replaceEnginePersistent(engine, persistent);
+  // Restore lastTick as well, but keep persisted coordinates and their original decay anchor.
+  engine.restoreState(persistent.lastAngle, persistent.lastIntensity, persistent.lastInteraction);
+  engine.state.history = fresh.state.history;
+  replaceEnginePersistent(engine, persistent);
+}
+
+async function transact<T>(
+  engine: MoodEngine,
+  action: (fresh: MoodEngine) => T,
+): Promise<T> {
+  let result!: T;
+  const next = await updatePersistentState((persistent) => {
+    const fresh = createEngine(engine, persistent);
+    result = action(fresh);
+    return fresh.persistent;
+  });
+  publishEngine(engine, next);
+  return result;
 }
 
 export async function applyGlobalMoodEvent(
   engine: MoodEngine,
   event: EmotionalEvent,
 ): Promise<EmotionChange> {
-  let change: EmotionChange | null = null;
-
-  try {
-    const next = await updatePersistentState((persistent) => {
-      replaceEnginePersistent(engine, persistent);
-      restoreEngineFromPersistent(engine);
-      if (!engine.persistent.emotionUpdatesEnabled) {
-        change = {
-          previousAngle: engine.state.angle,
-          newAngle: engine.state.angle,
-          intensityChange: 0,
-          catchphrase: engine.getEmotionPhrase(),
-          notify: false,
-        };
-        return engine.persistent;
-      }
-      change = engine.processEvent(event);
-      syncMoodToPersistent(engine);
-      appendLatestHistorySnapshot(engine);
-      return engine.persistent;
-    });
-
-    replaceEnginePersistent(engine, next);
-    restoreEngineFromPersistent(engine);
-  } catch (err) {
-    console.error("[pi-persona] Failed to apply global mood event, fell back to a local update:", err);
-    if (!change) {
-      if (!engine.persistent.emotionUpdatesEnabled) {
-        change = {
-          previousAngle: engine.state.angle,
-          newAngle: engine.state.angle,
-          intensityChange: 0,
-          catchphrase: engine.getEmotionPhrase(),
-          notify: false,
-        };
-      } else {
-        change = engine.processEvent(event);
-        syncMoodToPersistent(engine);
-      }
-    }
+  const skip = (fresh: MoodEngine) => !fresh.persistent.emotionUpdatesEnabled ||
+    (event.trigger === "late_night" && Date.now() - (fresh.persistent.lastLateNightTrigger ?? 0) < 30 * 60 * 1000);
+  const unchanged = (fresh: MoodEngine): EmotionChange => ({
+    previousAngle: fresh.state.angle, newAngle: fresh.state.angle,
+    intensityChange: 0, catchphrase: fresh.getEmotionPhrase(), notify: false,
+  });
+  const current = await readPersistentStateLocked();
+  const view = createEngine(engine, current);
+  if (skip(view)) {
+    publishEngine(engine, current);
+    return unchanged(view);
   }
-
-  if (!change) {
-    throw new Error("Global mood event did not produce a change");
-  }
-  return change;
+  return transact(engine, (fresh) => {
+    // Recheck under the lock: another process may have disabled updates or fired the nightly event.
+    if (skip(fresh)) return unchanged(fresh);
+    const change = fresh.processEvent(event);
+    if (event.trigger === "late_night") fresh.persistent.lastLateNightTrigger = Date.now();
+    syncMoodToPersistent(fresh);
+    appendLatestHistorySnapshot(fresh);
+    return change;
+  });
 }
 
 export async function setGlobalMood(
@@ -134,55 +115,24 @@ export async function setGlobalMood(
   intensity: number,
   trigger: string,
 ): Promise<EmotionChange> {
-  let change: EmotionChange | null = null;
-
-  try {
-    const next = await updatePersistentState((persistent) => {
-      replaceEnginePersistent(engine, persistent);
-      restoreEngineFromPersistent(engine);
-      change = engine.setEmotion(emotion, intensity, trigger);
-      syncMoodToPersistent(engine);
-      appendLatestHistorySnapshot(engine);
-      return engine.persistent;
-    });
-
-    replaceEnginePersistent(engine, next);
-    restoreEngineFromPersistent(engine);
-  } catch (err) {
-    console.error("[pi-persona] Failed to set global mood, fell back to a local update:", err);
-    if (!change) {
-      change = engine.setEmotion(emotion, intensity, trigger);
-      syncMoodToPersistent(engine);
-    }
-  }
-
-  if (!change) {
-    throw new Error("Global mood set did not produce a change");
-  }
-  return change;
+  return transact(engine, (fresh) => {
+    const change = fresh.setEmotion(emotion, intensity, trigger);
+    syncMoodToPersistent(fresh);
+    appendLatestHistorySnapshot(fresh);
+    return change;
+  });
 }
 
 export async function setGlobalEmotionUpdatesEnabled(
   engine: MoodEngine,
   enabled: boolean,
 ): Promise<boolean> {
-  try {
-    const next = await updatePersistentState((persistent) => {
-      replaceEnginePersistent(engine, persistent);
-      restoreEngineFromPersistent(engine);
-      syncMoodToPersistent(engine);
-      engine.persistent.emotionUpdatesEnabled = enabled;
-      engine.persistent.lastInteraction = Date.now();
-      return engine.persistent;
-    });
-
-    replaceEnginePersistent(engine, next);
-    restoreEngineFromPersistent(engine);
-  } catch (err) {
-    console.error("[pi-persona] Failed to toggle emotion updates, fell back to a local update:", err);
-    engine.persistent.emotionUpdatesEnabled = enabled;
-    engine.persistent.lastInteraction = Date.now();
-  }
-
-  return engine.persistent.emotionUpdatesEnabled;
+  return transact(engine, (fresh) => {
+    if (fresh.persistent.emotionUpdatesEnabled !== enabled) {
+      syncMoodToPersistent(fresh);
+      fresh.persistent.emotionUpdatesEnabled = enabled;
+      fresh.persistent.lastInteraction = Date.now();
+    }
+    return enabled;
+  });
 }
